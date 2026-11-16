@@ -4,7 +4,10 @@
 运行：python modbus_rtu_tool.py            正常启动界面
       python modbus_rtu_tool.py --selftest 协议层自测（不开界面）
 """
+import json
+import os
 import queue
+import struct
 import sys
 import threading
 import time
@@ -24,6 +27,10 @@ APP_TITLE = "Modbus RTU 调试工具"
 FONT = ("Microsoft YaHei UI", 9)
 FONT_MONO = ("Consolas", 9)
 SLAVE_REG_COUNT = 65536         # 从机每类数据表地址数（全 16 位地址空间 0-65535）
+CFG_NAME = "modbus_config.json"     # 配置文件（与程序同目录）
+TYPE_LIST = ("16位无符号", "16位有符号", "32位无符号", "32位有符号", "32位浮点")
+COIL_TYPE = "位"
+BYTE_ORDERS = ("ABCD", "CDAB")
 
 # ============================ 协议层 ============================
 
@@ -233,6 +240,85 @@ def parse_addr(text):
     return n
 
 
+def type_qty(tname):
+    """该类型占几个寄存器"""
+    return 2 if tname.startswith("32") else 1
+
+
+def decode_regs(tname, regs, swap=False):
+    """寄存器 -> 数值。swap=True 时两个字交换（ABCD 最高字在前，CDAB 反之）"""
+    if tname == "16位无符号":
+        return regs[0]
+    if tname == "16位有符号":
+        v = regs[0]
+        return v - 0x10000 if v & 0x8000 else v
+    hi, lo = (regs[1], regs[0]) if swap else (regs[0], regs[1])
+    word = (hi << 16) | lo
+    if tname == "32位无符号":
+        return word
+    if tname == "32位有符号":
+        return word - 0x100000000 if word & 0x80000000 else word
+    return struct.unpack(">f", word.to_bytes(4, "big"))[0]
+
+
+def encode_regs(tname, text, swap=False):
+    """输入文本 -> 寄存器列表（1 个或 2 个）"""
+    raw = str(text).strip()
+    if not raw:
+        raise ValueError("空值")
+    if tname == "32位浮点":
+        try:
+            f = float(raw)
+        except ValueError:
+            raise ValueError("浮点格式错")
+        word = struct.unpack(">I", struct.pack(">f", f))[0]
+    else:
+        try:
+            v = parse_int(raw)
+        except ValueError:
+            raise ValueError("数值格式错")
+        if tname == "16位无符号":
+            if not 0 <= v <= 0xFFFF:
+                raise ValueError("值超出 0-65535")
+            return [v]
+        if tname == "16位有符号":
+            if not -0x8000 <= v <= 0x7FFF:
+                raise ValueError("值超出 -32768~32767")
+            return [v & 0xFFFF]
+        if tname == "32位无符号":
+            if not 0 <= v <= 0xFFFFFFFF:
+                raise ValueError("值超出 0-4294967295")
+            word = v
+        else:
+            if not -0x80000000 <= v <= 0x7FFFFFFF:
+                raise ValueError("值超出 32 位有符号范围")
+            word = v & 0xFFFFFFFF
+    hi, lo = word >> 16, word & 0xFFFF
+    return [lo, hi] if swap else [hi, lo]
+
+
+def fmt_val(v):
+    return "%.7g" % v if isinstance(v, float) else str(v)
+
+
+def parse_hex_frame(text, with_crc=True):
+    """HEX 文本 -> 字节；with_crc=True 时自动补 CRC"""
+    t = "".join(str(text).replace(",", " ").replace("0X", " ").replace("0x", " ").split())
+    if not t:
+        raise ValueError("报文为空")
+    if len(t) % 2:
+        raise ValueError("HEX 位数不是偶数")
+    try:
+        body = bytes.fromhex(t)
+    except ValueError:
+        raise ValueError("含非 HEX 字符")
+    if not body:
+        raise ValueError("报文为空")
+    if len(body) + 2 > 256:
+        raise ValueError("RTU 一帧最多 256 字节")
+    return add_crc(body) if with_crc else body
+
+
 def make_read_frame(slave, fc, addr, qty):
     return add_crc(bytes((slave, fc, addr >> 8 & 0xFF, addr & 0xFF, qty >> 8 & 0xFF, qty & 0xFF)))
 
@@ -249,6 +335,16 @@ def make_write_frame(slave, fc, addr, val):
     if fc == 15:
         return add_crc(bytes((slave, 15, hi, lo, 0, 1, 1)) + (b"\x01" if val else b"\x00"))
     raise ValueError("功能码 %s 不支持写" % fc)
+
+
+def make_write_regs_frame(slave, addr, vals):
+    """FC16 写多个寄存器（vals 是 0-65535 的整数列表，1-123 个）"""
+    n = len(vals)
+    if not 1 <= n <= 123:
+        raise ValueError("一次写 1-123 个寄存器")
+    body = b"".join((v & 0xFFFF).to_bytes(2, "big") for v in vals)
+    return add_crc(bytes((slave, 16, addr >> 8 & 0xFF, addr & 0xFF,
+                          n >> 8 & 0xFF, n & 0xFF, len(body))) + body)
 
 
 def read_frame_from(ser, timeout, want_len_fn):
@@ -281,8 +377,10 @@ class App:
         self.wrec = {}          # (区, 地址) → Treeview 行 iid
         self.port_map = {}
         self.tx_count = self.rx_count = self.err_count = 0
+        self.log_backlog = []   # 日志暂停刷新时积压的行
         self._build()
         self.refresh_ports()
+        self.load_config(quiet=True)
         self._pump()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
@@ -306,6 +404,7 @@ class App:
         self.var_mode = tk.StringVar(value="master")
         self.var_poll = tk.BooleanVar(value=False)
         self.var_interval = tk.StringVar(value="500")
+        self.var_byteorder = tk.StringVar(value="ABCD")
 
         self._build_port_bar()
 
@@ -361,9 +460,16 @@ class App:
         self.lb_state = tk.Label(r1, text="● 未连接", fg="#888888", font=FONT)
         self.lb_state.pack(side="left")
 
+        r2 = ttk.Frame(box)
+        r2.pack(fill="x", padx=6, pady=(0, 6))
+        ttk.Button(r2, text="保存配置", width=9, command=self.save_config).pack(side="left")
+        ttk.Button(r2, text="加载配置", width=9, command=self.load_config).pack(side="left", padx=4)
+        ttk.Label(r2, text="配置文件 %s（与程序同目录，关窗口自动保存）" % CFG_NAME,
+                  foreground="#777777").pack(side="left", padx=8)
+
     def _build_master(self):
         f = self.frm_master
-        head = ("✓", "#", "功能区", "地址(0-65535)", "功能码", "值 / 读结果", "状态", "读写")
+        head = ("✓", "#", "读写", "功能区", "地址(0-65535)", "功能码", "类型", "值 / 读结果", "状态")
         for c, t in enumerate(head):
             tk.Label(f, text=t, font=FONT, anchor="w").grid(
                 row=0, column=c, sticky="w", padx=3, pady=(4, 2))
@@ -376,36 +482,39 @@ class App:
             ent_addr = tk.StringVar(value=str(i))
             cb_fc = ttk.Combobox(f, width=16, state="readonly", values=ZONE_ITEMS["4x"])
             cb_fc.set(ZONE_ITEMS["4x"][0])
+            cb_type = ttk.Combobox(f, width=11, state="readonly", values=TYPE_LIST)
+            cb_type.set(TYPE_LIST[0])
             ent_val = tk.StringVar(value="0")
             lb_st = tk.Label(f, text="—", fg="#888888", font=FONT, anchor="w")
             row = {"chk": chk, "zone": cb_zone, "addr": ent_addr, "fc": cb_fc,
-                   "val": ent_val, "status": lb_st}
+                   "type": cb_type, "val": ent_val, "status": lb_st}
             self.rows.append(row)
 
             tk.Checkbutton(f, variable=chk).grid(row=rw, column=0, sticky="w", padx=2)
             tk.Label(f, text=str(rw), font=FONT, width=3, anchor="w").grid(
                 row=rw, column=1, sticky="w")
-            cb_zone.grid(row=rw, column=2, sticky="w", padx=2, pady=1)
-            ttk.Entry(f, width=9, textvariable=ent_addr).grid(row=rw, column=3, sticky="w", padx=2)
-            cb_fc.grid(row=rw, column=4, sticky="w", padx=2)
-            ttk.Entry(f, width=12, textvariable=ent_val).grid(row=rw, column=5, sticky="w", padx=2)
-            lb_st.grid(row=rw, column=6, sticky="w", padx=2)
             op = ttk.Frame(f)
-            op.grid(row=rw, column=7, sticky="w", padx=2)
+            op.grid(row=rw, column=2, sticky="w", padx=(2, 6))
             ttk.Button(op, text="读", width=3, command=lambda n=i: self.start_op("read", [n])).pack(
                 side="left")
             ttk.Button(op, text="写", width=3, command=lambda n=i: self.start_op("write", [n])).pack(
                 side="left", padx=(3, 0))
+            cb_zone.grid(row=rw, column=3, sticky="w", padx=2, pady=1)
+            ttk.Entry(f, width=9, textvariable=ent_addr).grid(row=rw, column=4, sticky="w", padx=2)
+            cb_fc.grid(row=rw, column=5, sticky="w", padx=2)
+            cb_type.grid(row=rw, column=6, sticky="w", padx=2)
+            ttk.Entry(f, width=12, textvariable=ent_val).grid(row=rw, column=7, sticky="w", padx=2)
+            lb_st.grid(row=rw, column=8, sticky="w", padx=2)
 
             cb_zone.bind("<<ComboboxSelected>>",
                          lambda e, n=i: self.on_zone_change(n))
             cb_fc.bind("<<ComboboxSelected>>",
                        lambda e, n=i: self.on_fc_change(n))
 
-        f.columnconfigure(6, weight=1)
+        f.columnconfigure(9, weight=1)
 
         bar = ttk.Frame(f)
-        bar.grid(row=21, column=0, columnspan=8, sticky="ew", padx=4, pady=(6, 4))
+        bar.grid(row=21, column=0, columnspan=9, sticky="ew", padx=4, pady=(6, 4))
         ttk.Button(bar, text="读全部", command=lambda: self.start_op("read", list(range(20)))).pack(
             side="left")
         ttk.Button(bar, text="写全部", command=lambda: self.start_op("write", list(range(20)))).pack(
@@ -415,6 +524,10 @@ class App:
         ttk.Button(bar, text="写选中", command=lambda: self.start_op("write", self.checked())).pack(
             side="left", padx=4)
         ttk.Button(bar, text="清空状态", command=self.clear_status).pack(side="left")
+        ttk.Button(bar, text="扫描站号", command=self.scan_slaves).pack(side="left", padx=(12, 0))
+        ttk.Label(bar, text="  字节序").pack(side="left")
+        ttk.Combobox(bar, width=6, state="readonly", values=BYTE_ORDERS,
+                     textvariable=self.var_byteorder).pack(side="left", padx=2)
 
         ttk.Checkbutton(bar, text="自动轮询", variable=self.var_poll,
                         command=self.on_poll).pack(side="left", padx=(20, 2))
@@ -475,8 +588,28 @@ class App:
         ttk.Button(bar, text="清空日志", command=self.clear_log).pack(side="left")
         self.var_hexonly = tk.BooleanVar(value=True)
         ttk.Checkbutton(bar, text="仅显示报文", variable=self.var_hexonly).pack(side="left", padx=8)
+        self.var_follow = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="自动滚动", variable=self.var_follow).pack(side="left")
+        self.var_pauselog = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="暂停刷新", variable=self.var_pauselog,
+                        command=self.on_pause_log).pack(side="left", padx=8)
+        ttk.Button(bar, text="滚到底部", command=self.scroll_log_end).pack(side="left")
         self.lb_count = ttk.Label(bar, text="TX 0  RX 0  错 0")
         self.lb_count.pack(side="right")
+
+        bar2 = ttk.Frame(box)
+        bar2.pack(fill="x", padx=6, pady=(4, 0))
+        ttk.Label(bar2, text="自定义报文").pack(side="left")
+        self.ent_raw = tk.StringVar()
+        ttk.Entry(bar2, width=44, font=FONT_MONO,
+                  textvariable=self.ent_raw).pack(side="left", padx=6)
+        self.var_rawcrc = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar2, text="自动加 CRC", variable=self.var_rawcrc).pack(side="left")
+        ttk.Button(bar2, text="发送", width=8, command=self.send_raw).pack(side="left", padx=6)
+        ttk.Button(bar2, text="清空", width=6,
+                   command=lambda: self.ent_raw.set("")).pack(side="left")
+        ttk.Label(bar2, text="例 01 03 00 00 00 01", foreground="#777777").pack(
+            side="left", padx=8)
 
         wrap = ttk.Frame(box)
         wrap.pack(fill="both", expand=True, padx=6, pady=4)
@@ -671,10 +804,20 @@ class App:
         return [i for i, r in enumerate(self.rows) if r["chk"].get()]
 
     def on_zone_change(self, i):
-        zone = self.rows[i]["zone"].get()
+        row = self.rows[i]
+        zone = row["zone"].get()
         items = ZONE_ITEMS[zone]
-        self.rows[i]["fc"]["values"] = items
-        self.rows[i]["fc"].set(items[0])
+        row["fc"]["values"] = items
+        row["fc"].set(items[0])
+        if zone in ("4x", "3x"):
+            row["type"]["values"] = TYPE_LIST
+            row["type"].configure(state="readonly")
+            if row["type"].get() not in TYPE_LIST:
+                row["type"].set(TYPE_LIST[0])
+        else:
+            row["type"]["values"] = (COIL_TYPE,)
+            row["type"].set(COIL_TYPE)
+            row["type"].configure(state="disabled")
 
     def on_fc_change(self, i):
         pass
@@ -729,17 +872,22 @@ class App:
         row = self.rows[i]
         zone = row["zone"].get()
         fc = ZONE_READ_FC[zone]
+        tname = row["type"].get() if zone in ("4x", "3x") else COIL_TYPE
+        qty = type_qty(tname)
         try:
             addr = parse_addr(row["addr"].get())
         except ValueError as e:
             self.msgq.put(("status", i, str(e), "#c62828"))
+            return
+        if addr + qty - 1 > 0xFFFF:
+            self.msgq.put(("status", i, "地址+字长超出 0-65535", "#c62828"))
             return
         try:
             slave = int(self.var_slave.get().strip())
         except ValueError:
             self.msgq.put(("status", i, "站号格式错", "#c62828"))
             return
-        frame = make_read_frame(slave, fc, addr, 1)
+        frame = make_read_frame(slave, fc, addr, qty)
         self.msgq.put(("log", "TX", frame))
         try:
             resp = self._transact(frame)
@@ -755,12 +903,22 @@ class App:
         if not ok:
             self.msgq.put(("status", i, str(data), "#c62828"))
             return
-        val = data[0] if data else 0
-        self.msgq.put(("value", i, str(val)))
+        if len(data) < qty:
+            self.msgq.put(("status", i, "应答数据不足", "#c62828"))
+            return
+        if zone in ("0x", "1x"):
+            text = str(data[0])
+        else:
+            text = fmt_val(decode_regs(tname, data, self.var_byteorder.get() == "CDAB"))
+        self.msgq.put(("value", i, text))
         self.msgq.put(("status", i, "读成功", "#1a7f37"))
 
     def _do_write(self, i):
         row = self.rows[i]
+        zone = row["zone"].get()
+        if zone in ("3x", "1x"):
+            self.msgq.put(("status", i, "只读区不可写", "#c62828"))
+            return
         try:
             fc = int(row["fc"].get().split()[0], 16)
         except (ValueError, IndexError):
@@ -775,13 +933,29 @@ class App:
             self.msgq.put(("status", i, str(e), "#c62828"))
             return
         try:
-            val = parse_int(row["val"].get(), 0)
             slave = int(self.var_slave.get().strip())
         except ValueError:
-            self.msgq.put(("status", i, "值/站号格式错", "#c62828"))
+            self.msgq.put(("status", i, "站号格式错", "#c62828"))
             return
         try:
-            frame = make_write_frame(slave, fc, addr, val)
+            if zone == "0x":
+                val = parse_int(row["val"].get(), 0)
+                if val not in (0, 1):
+                    raise ValueError("线圈值只能是 0 或 1")
+                frame = make_write_frame(slave, fc, addr, val)
+                fc_used = fc
+            else:
+                tname = row["type"].get()
+                regs = encode_regs(tname, row["val"].get(),
+                                   self.var_byteorder.get() == "CDAB")
+                if addr + len(regs) - 1 > 0xFFFF:
+                    raise ValueError("地址+字长超出 0-65535")
+                if len(regs) > 1 or fc == 16:
+                    frame = make_write_regs_frame(slave, addr, regs)
+                    fc_used = 16
+                else:
+                    frame = make_write_frame(slave, 6, addr, regs[0])
+                    fc_used = 6
         except ValueError as e:
             self.msgq.put(("status", i, str(e), "#c62828"))
             return
@@ -799,11 +973,11 @@ class App:
         if not crc_ok(resp):
             self.msgq.put(("status", i, "CRC 校验错", "#c62828"))
             return
-        if resp[1] == (fc | 0x80):
+        if resp[1] == (fc_used | 0x80):
             code = resp[2]
             self.msgq.put(("status", i, "异常码%02X %s" % (code, EXC_TEXT.get(code, "")), "#c62828"))
             return
-        if resp[1] != fc:
+        if resp[1] != fc_used:
             self.msgq.put(("status", i, "功能码不符", "#c62828"))
             return
         self.msgq.put(("status", i, "写成功", "#1a7f37"))
@@ -820,12 +994,184 @@ class App:
             self.start_op("read", idxes)
         self.root.after(max(200, int(self.var_interval.get() or 500)), self._poll_tick)
 
+    # ---------- 站号扫描 ----------
+    def scan_slaves(self):
+        if not self.ser:
+            messagebox.showwarning("提示", "请先打开串口")
+            return
+        if self.var_mode.get() != "master":
+            messagebox.showinfo("提示", "请先切到主机模式再扫描")
+            return
+        if self.busy:
+            messagebox.showinfo("提示", "正在收发数据，稍后再扫")
+            return
+        if not messagebox.askyesno("扫描站号",
+                                   "从 1 扫到 247，每个站号发一帧「读保持寄存器 0」请求。\n"
+                                   "没有从站时大约需要 20 秒。现在开始？"):
+            return
+        self.busy = True
+        threading.Thread(target=self._scan_worker, daemon=True).start()
+
+    def _scan_worker(self):
+        found = []
+        try:
+            for sid in range(1, 248):
+                ser = self.ser
+                if not ser or not ser.is_open:
+                    break
+                frame = make_read_frame(sid, 3, 0, 1)
+                try:
+                    with self.io_lock:
+                        ser.reset_input_buffer()
+                        ser.write(frame)
+                        ser.flush()
+                        resp = read_frame_from(ser, 0.08, reply_len)
+                except Exception:
+                    resp = b""
+                if resp and len(resp) >= 5 and crc_ok(resp) and resp[0] == sid:
+                    found.append(sid)
+                    self.msgq.put(("logline", "站号 %d 在线：%s" % (sid, hexs(resp)), "rx"))
+                if sid % 25 == 0:
+                    self.msgq.put(("logline", "扫描进度 %d/247" % sid, "info"))
+        finally:
+            self.msgq.put(("scanfound", found))
+            self.msgq.put(("done",))
+
+    def on_scan_found(self, found):
+        if found:
+            text = "、".join(str(x) for x in found)
+            self.log_line("扫描完成，在线站号：%s" % ", ".join(str(x) for x in found), "info")
+            messagebox.showinfo("扫描完成", "在线站号：%s" % text)
+        else:
+            self.log_line("扫描完成，没有收到任何应答", "info")
+            messagebox.showinfo("扫描完成",
+                                "1-247 都没应答。\n请检查接线、波特率、校验位和站号设置。")
+
+    # ---------- 自定义报文 ----------
+    def send_raw(self):
+        if not self.ser:
+            messagebox.showwarning("提示", "请先打开串口")
+            return
+        if self.busy:
+            return
+        try:
+            frame = parse_hex_frame(self.ent_raw.get(), self.var_rawcrc.get())
+        except ValueError as e:
+            messagebox.showwarning("报文格式错", str(e))
+            return
+        self.busy = True
+        threading.Thread(target=self._raw_worker, args=(frame,), daemon=True).start()
+
+    def _raw_worker(self, frame):
+        try:
+            self.msgq.put(("log", "TX", frame))
+            try:
+                resp = self._transact(frame)
+            except Exception as e:
+                self.msgq.put(("logerr", "自定义报文发送失败: %s" % e))
+                return
+            if not resp:
+                self.msgq.put(("logerr", "自定义报文无应答（超时）"))
+                return
+            self.msgq.put(("log", "RX", resp))
+            if not crc_ok(resp):
+                self.msgq.put(("logerr", "应答 CRC 校验错"))
+        finally:
+            self.msgq.put(("done",))
+
+    # ---------- 配置 ----------
+    def cfg_path(self):
+        return os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), CFG_NAME)
+
+    def save_config(self, quiet=False):
+        data = {
+            "port": self.var_port.get(), "baud": self.var_baud.get(),
+            "stop": self.var_stop.get(), "parity": self.var_parity.get(),
+            "slave": self.var_slave.get(), "mode": self.var_mode.get(),
+            "interval": self.var_interval.get(), "byteorder": self.var_byteorder.get(),
+            "rows": [{"chk": bool(r["chk"].get()), "zone": r["zone"].get(),
+                      "addr": r["addr"].get(), "fc": r["fc"].get(),
+                      "type": r["type"].get(), "val": r["val"].get()} for r in self.rows],
+            "tables": {k: {str(i): v for i, v in enumerate(getattr(self.slave, k)) if v}
+                       for k in ("regs4", "regs3", "coils0", "dis1")},
+        }
+        try:
+            with open(self.cfg_path(), "w", encoding="utf-8") as fp:
+                json.dump(data, fp, ensure_ascii=False, indent=1)
+        except Exception as e:
+            self.log_line("保存配置失败：%s" % e, "err")
+            return False
+        if not quiet:
+            self.log_line("配置已保存：%s" % self.cfg_path(), "info")
+        return True
+
+    def load_config(self, quiet=False):
+        p = self.cfg_path()
+        if not os.path.exists(p):
+            if not quiet:
+                self.log_line("没有配置文件：%s" % p, "err")
+            return False
+        try:
+            with open(p, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+            for key, var in (("baud", self.var_baud), ("stop", self.var_stop),
+                             ("parity", self.var_parity), ("slave", self.var_slave),
+                             ("interval", self.var_interval),
+                             ("byteorder", self.var_byteorder)):
+                if data.get(key) is not None:
+                    var.set(str(data[key]))
+            for i, r in enumerate((data.get("rows") or [])[:20]):
+                row = self.rows[i]
+                if r.get("zone") in ZONE_ITEMS:
+                    row["zone"].set(r["zone"])
+                self.on_zone_change(i)
+                if r.get("fc") in row["fc"]["values"]:
+                    row["fc"].set(r["fc"])
+                if r.get("type") in row["type"]["values"]:
+                    row["type"].set(r["type"])
+                row["addr"].set(str(r.get("addr", i)))
+                row["val"].set(str(r.get("val", "0")))
+                row["chk"].set(bool(r.get("chk", i < 8)))
+            tables = data.get("tables") or {}
+            for k in ("regs4", "regs3", "coils0", "dis1"):
+                tbl = getattr(self.slave, k)
+                for a, v in (tables.get(k) or {}).items():
+                    try:
+                        idx = int(a)
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= idx < SLAVE_REG_COUNT:
+                        tbl[idx] = int(v) & 0xFFFF
+            if data.get("port") in self.cb_port["values"]:
+                self.var_port.set(data["port"])
+            if data.get("mode") in ("master", "slave") and \
+                    data["mode"] != self.var_mode.get():
+                self.var_mode.set(data["mode"])
+                self.on_mode()
+        except Exception as e:
+            self.log_line("加载配置失败：%s" % e, "err")
+            return False
+        if not quiet:
+            self.log_line("已加载配置：%s" % p, "info")
+        return True
+
     # ---------- 日志与消息泵 ----------
+    def _append_log(self, text, tag):
+        if self.var_pauselog.get():
+            self.log_backlog.append((text, tag))
+            if len(self.log_backlog) > 2000:
+                del self.log_backlog[:500]
+            return
+        if tag == "info" and self.var_hexonly.get():
+            return
+        self.txt_log.insert("end", text, tag)
+        if self.var_follow.get():
+            self.txt_log.see("end")
+        self._trim_log()
+
     def log_line(self, text, tag="info"):
         ts = time.strftime("%H:%M:%S")
-        self.txt_log.insert("end", "%s  %s\n" % (ts, text), tag)
-        self.txt_log.see("end")
-        self._trim_log()
+        self._append_log("%s  %s\n" % (ts, text), tag)
 
     def log_frame(self, direction, frame):
         ts = time.strftime("%H:%M:%S")
@@ -833,11 +1179,21 @@ class App:
             self.tx_count += 1
         else:
             self.rx_count += 1
-        self.txt_log.insert("end", "%s %s → %s\n" % (ts, direction, hexs(frame)),
-                            "tx" if direction == "TX" else "rx")
-        self.txt_log.see("end")
+        self._append_log("%s %s → %s\n" % (ts, direction, hexs(frame)),
+                         "tx" if direction == "TX" else "rx")
         self.lb_count.configure(text="TX %d  RX %d  错 %d" % (self.tx_count, self.rx_count, self.err_count))
-        self._trim_log()
+
+    def scroll_log_end(self):
+        self.txt_log.see("end")
+
+    def on_pause_log(self):
+        """取消暂停时把积压的行补进日志"""
+        if not self.var_pauselog.get():
+            for text, tag in self.log_backlog:
+                self.txt_log.insert("end", text, tag)
+            self.log_backlog.clear()
+            self.txt_log.see("end")
+            self._trim_log()
 
     def _trim_log(self):
         try:
@@ -870,6 +1226,8 @@ class App:
                     self.busy = False
                 elif kind == "slavewrite":
                     self.record_slave_write(msg[1], msg[2], msg[3])
+                elif kind == "scanfound":
+                    self.on_scan_found(msg[1])
         except queue.Empty:
             pass
         self.root.after(40, self._pump)
@@ -945,6 +1303,10 @@ class App:
         self.lb_count.configure(text="TX 0  RX 0  错 0")
 
     def on_close(self):
+        try:
+            self.save_config(quiet=True)
+        except Exception:
+            pass
         try:
             self.var_poll.set(False)
             self.stop_slave()
@@ -1145,6 +1507,73 @@ def selftest():
     dev5 = SlaveDevice()
     dev5.on_write = lambda fc, addr, vals: 1 / 0
     chk("回调抛异常不影响应答", dev5.handle(add_crc(bytes((1, 6, 0, 1, 0, 9)))) is not None)
+
+    print("=== 9. 数值类型编解码 ===")
+    chk("16 位无符号 解码 65535", decode_regs("16位无符号", [0xFFFF]) == 65535)
+    chk("16 位有符号 解码 -2", decode_regs("16位有符号", [0xFFFE]) == -2)
+    chk("16 位有符号 解码 32767", decode_regs("16位有符号", [0x7FFF]) == 32767)
+    chk("32 位无符号 解码 ABCD", decode_regs("32位无符号", [0x0001, 0x0002]) == 0x00010002,
+        decode_regs("32位无符号", [0x0001, 0x0002]))
+    chk("32 位无符号 解码 CDAB", decode_regs("32位无符号", [0x0001, 0x0002], True) == 0x00020001,
+        decode_regs("32位无符号", [0x0001, 0x0002], True))
+    chk("32 位有符号 解码 -1", decode_regs("32位有符号", [0xFFFF, 0xFFFF]) == -1)
+    w0 = struct.unpack(">I", struct.pack(">f", 3.14159))[0]
+    chk("32 位浮点 解码", abs(decode_regs("32位浮点", [w0 >> 16, w0 & 0xFFFF]) - 3.14159) < 1e-5,
+        decode_regs("32位浮点", [w0 >> 16, w0 & 0xFFFF]))
+    chk("32 位浮点 解码 CDAB", abs(decode_regs("32位浮点", [w0 & 0xFFFF, w0 >> 16], True) - 3.14159) < 1e-5)
+    chk("16 位有符号 编码 -2", encode_regs("16位有符号", "-2") == [0xFFFE], encode_regs("16位有符号", "-2"))
+    chk("32 位无符号 编码 65538", encode_regs("32位无符号", "65538") == [0x0001, 0x0002],
+        encode_regs("32位无符号", "65538"))
+    enc = encode_regs("32位浮点", "3.14159")
+    chk("32 位浮点 编码再解码", len(enc) == 2 and abs(decode_regs("32位浮点", enc) - 3.14159) < 1e-5, enc)
+    enc2 = encode_regs("32位浮点", "3.14159", True)
+    chk("32 位浮点 CDAB 是字交换", enc2 == [enc[1], enc[0]], enc2)
+    chk("qty 16 位占 1 个寄存器", type_qty("16位无符号") == 1)
+    chk("qty 32 位占 2 个寄存器", type_qty("32位浮点") == 2)
+    for tname, bad in (("16位无符号", "70000"), ("16位有符号", "-40000"),
+                       ("32位无符号", "-1"), ("32位有符号", "3000000000"),
+                       ("32位浮点", "abc"), ("16位无符号", "")):
+        try:
+            encode_regs(tname, bad)
+            chk("%s 编码 %r 报错" % (tname, bad), False)
+        except ValueError:
+            chk("%s 编码 %r 报错" % (tname, bad), True)
+    chk("fmt_val 浮点格式", fmt_val(3.14159265) == "3.141593", fmt_val(3.14159265))
+    chk("fmt_val 整数不带小数点", fmt_val(65535) == "65535", fmt_val(65535))
+
+    print("=== 10. 多寄存器写帧（FC16）===")
+    fr = make_write_regs_frame(3, 100, [1, 2, 3])
+    chk("站号/功能码/地址", fr[0:4] == b"\x03\x10\x00\x64", hexs(fr))
+    chk("数量与字节数", fr[4:7] == b"\x00\x03\x06", hexs(fr))
+    chk("帧长 = 9 + 2*数量", len(fr) == 9 + 2 * 3, len(fr))
+    chk("CRC 正确", crc_ok(fr), hexs(fr))
+    dv = SlaveDevice()
+    rr = dv.handle(make_write_regs_frame(1, 5, [0x11, 0x22]))
+    chk("从机能接收 FC16 多写", rr is not None and dv.regs4[5] == 0x11 and dv.regs4[6] == 0x22,
+        hexs(rr) if rr else None)
+    chk("FC16 多写应答原样回显地址数量", rr is not None and rr[2:6] == b"\x00\x05\x00\x02", hexs(rr) if rr else None)
+    for bad in ([], list(range(124))):
+        try:
+            make_write_regs_frame(1, 0, bad)
+            chk("FC16 数量 %d 报错" % len(bad), False)
+        except ValueError:
+            chk("FC16 数量 %d 报错" % len(bad), True)
+
+    print("=== 11. 自定义报文解析 ===")
+    body = b"\x01\x03\x00\x00\x00\x01"
+    chk("空格分隔 + 自动补 CRC", parse_hex_frame("01 03 00 00 00 01") == add_crc(body),
+        hexs(parse_hex_frame("01 03 00 00 00 01")))
+    chk("自带的 84 0A 就是正确 CRC", hexs(add_crc(body)) == "01 03 00 00 00 01 84 0A", hexs(add_crc(body)))
+    chk("逗号分隔", parse_hex_frame("01,03,00,00,00,01") == add_crc(body))
+    chk("0x 前缀", parse_hex_frame("0x01 0x03 0x00 0x00 0x00 0x01") == add_crc(body))
+    chk("with_crc=False 原样不补", parse_hex_frame("01 03 00", False) == b"\x01\x03\x00")
+    chk("整帧带 CRC 时 with_crc=False 原样", parse_hex_frame("01 03 00 00 00 01 84 0A", False) == add_crc(body))
+    for bad in ("", "01 0", "zz", "0G", " ".join(["00"] * 255)):
+        try:
+            parse_hex_frame(bad)
+            chk("非法报文 %r 报错" % bad[:10], False)
+        except ValueError:
+            chk("非法报文 %r 报错" % bad[:10], True)
 
     print()
     print("---- 共 %d 项，失败 %d 项 ----" % (len(checks), len(fails)))

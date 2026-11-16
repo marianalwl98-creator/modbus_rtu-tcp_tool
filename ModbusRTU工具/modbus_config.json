@@ -1,0 +1,178 @@
+{
+ "port": "COM1  通信端口 (COM1)",
+ "baud": "9600",
+ "stop": "1",
+ "parity": "无 N",
+ "slave": "1",
+ "mode": "master",
+ "interval": "500",
+ "byteorder": "ABCD",
+ "rows": [
+  {
+   "chk": true,
+   "zone": "4x",
+   "addr": "0",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": true,
+   "zone": "4x",
+   "addr": "1",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": true,
+   "zone": "4x",
+   "addr": "2",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": true,
+   "zone": "4x",
+   "addr": "3",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": true,
+   "zone": "4x",
+   "addr": "4",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": true,
+   "zone": "4x",
+   "addr": "5",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": true,
+   "zone": "4x",
+   "addr": "6",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": true,
+   "zone": "4x",
+   "addr": "7",
+   "fc": "06 写单寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": false,
+   "zone": "4x",
+   "addr": "8",
+   "fc": "06 写单寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": false,
+   "zone": "4x",
+   "addr": "9",
+   "fc": "10 写多寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": false,
+   "zone": "4x",
+   "addr": "10",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": false,
+   "zone": "4x",
+   "addr": "11",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": false,
+   "zone": "4x",
+   "addr": "12",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": false,
+   "zone": "4x",
+   "addr": "13",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": false,
+   "zone": "4x",
+   "addr": "14",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": false,
+   "zone": "4x",
+   "addr": "15",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": false,
+   "zone": "4x",
+   "addr": "16",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": false,
+   "zone": "4x",
+   "addr": "17",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": false,
+   "zone": "4x",
+   "addr": "18",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  },
+  {
+   "chk": false,
+   "zone": "4x",
+   "addr": "19",
+   "fc": "03 读保持寄存器",
+   "type": "16位无符号",
+   "val": "0"
+  }
+ ],
+ "tables": {
+  "regs4": {},
+  "regs3": {},
+  "coils0": {},
+  "dis1": {}
+ }
+}
