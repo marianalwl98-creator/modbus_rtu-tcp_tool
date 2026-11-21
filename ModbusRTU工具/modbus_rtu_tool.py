@@ -440,6 +440,60 @@ def frame_masked(d, sids, hide_req, hide_rsp):
     return False
 
 
+def bus_frame_at(buf, i):
+    """buf[i] 开头如果是一帧完整合法的帧，返回它的字节数，否则 None。
+    先按结构算长度（请求/应答看功能码），再用 CRC 认；认不出的功能码就按 CRC 找最短合法帧。
+    """
+    m = len(buf) - i
+    if m < 5:
+        return None
+    fc = buf[i + 1]
+    cand = []
+    if fc & 0x80:                                   # 异常应答：站号 功能码|0x80 异常码 CRC
+        cand.append(5)
+    elif fc in (1, 2, 3, 4):
+        cand.append(8)                              # 请求：站号 功能码 地址 数量 CRC
+        bc = buf[i + 2]
+        if 2 <= bc <= 250:
+            cand.append(5 + bc)                     # 应答：站号 功能码 字节数 数据 CRC
+    elif fc in (5, 6):
+        cand.append(8)
+    elif fc in (15, 16):
+        cand.append(8)                              # 应答：回显地址与数量
+        if m > 6:
+            bc = buf[i + 6]
+            if 1 <= bc <= 250:
+                cand.append(9 + bc)                 # 请求：带字节数与数据
+    for L in cand:
+        if L <= m and crc_ok(bytes(buf[i:i + L])):
+            return L
+    if 1 <= buf[i] <= 247:                          # 兜底：不认识的帧按 CRC 硬找
+        for L in range(5, min(m, 260) + 1):
+            if crc_ok(bytes(buf[i:i + L])):
+                return L
+    return None
+
+
+def split_bus_frames(buf):
+    """把收到的字节流拆成一帧一帧：靠 CRC 认帧，不靠空闲间隔。
+    总线上连着发好几帧（中间没有 3.5 字符静默）也能拆开。
+    返回 (帧列表, 没拆成的尾部字节)
+    """
+    frames = []
+    i = 0
+    end = 0
+    n = len(buf)
+    while i < n:
+        L = bus_frame_at(buf, i)
+        if L:
+            frames.append(bytes(buf[i:i + L]))
+            i += L
+            end = i
+        else:
+            i += 1
+    return frames, bytes(buf[end:])
+
+
 def read_frame_from(ser, timeout, want_len_fn):
     buf = b""
     deadline = time.time() + timeout
@@ -1009,24 +1063,29 @@ class App:
         self.mon_thread = None
 
     def _monitor_loop(self, gap):
-        """只读串口，按空闲间隔切帧（Modbus RTU 里 3.5 个字符时间就是帧边界）"""
+        """只读串口。Modbus RTU 里 3.5 个字符时间的静默是帧边界，但有些主站发完一帧
+        马上发下一帧、中间没有静默，这时候光靠空闲间隔会把好几帧粘成一坨（CRC 全错）。
+        所以这里靠 CRC 认帧：收到字节就按结构拆，拆出一帧就先送出去，剩下的字节留着等下一段。
+        """
         ser = self.ser
         buf = bytearray()
         last = 0.0
         while not self.mon_stop and ser and ser.is_open:
             try:
-                data = ser.read(256)
+                data = ser.read(128)
             except Exception:
                 break
             now = time.time()
             if data:
-                if buf and now - last > gap:
-                    self.msgq.put(("bus", bytes(buf)))
-                    del buf[:]
                 buf += data
                 last = now
-            elif buf and now - last > gap:
-                self.msgq.put(("bus", bytes(buf)))
+                frames, rest = split_bus_frames(buf)
+                if frames:
+                    for f in frames:
+                        self.msgq.put(("bus", f))
+                    buf = bytearray(rest)
+            elif buf and now - last > gap:          # 安静下来了还有剩字节：残帧/噪声
+                self.msgq.put(("busraw", bytes(buf)))
                 del buf[:]
 
     def _mask_sids(self):
@@ -1675,6 +1734,9 @@ class App:
                     self.on_scan_found(msg[1])
                 elif kind == "bus":
                     self.on_bus_frame(msg[1])
+                elif kind == "busraw":
+                    if len(msg[1]) >= 4:            # 拆不出帧的残字节：当成一帧坏帧看
+                        self.on_bus_frame(msg[1])
         except queue.Empty:
             pass
         if self.mon_thread:
@@ -2055,6 +2117,68 @@ def selftest():
     chk("屏蔽站号不命中", frame_masked(d, {8}, False, False) is False)
     chk("屏蔽请求方向", frame_masked(d, set(), True, False) is True)
     chk("屏蔽应答方向不命中请求", frame_masked(d, set(), False, True) is False)
+
+    print("=== 13. 总线帧切分（连着发也能拆开）===")
+    glue = bytes.fromhex("0110001400020400000000F35001100014000201CC")
+    fs, rest = split_bus_frames(glue)
+    chk("两帧粘一起 → 拆成 2 帧", len(fs) == 2 and rest == b"", str((len(fs), rest.hex())))
+    chk("拆出来的帧 CRC 都对", all(crc_ok(f) for f in fs), str([f.hex() for f in fs]))
+    d0, d1 = parse_bus_frame(fs[0]), parse_bus_frame(fs[1])
+    chk("拆出来的方向是 请求→应答", d0["dir"] == "请求" and d1["dir"] == "应答", str((d0["dir"], d1["dir"])))
+    chk("FC16 请求拆开后地址 20 数量 2", d0["addr"] == 20 and d0["qty"] == 2, str(d0))
+    two = add_crc(bytes((1, 3, 0, 0, 0, 1))) + add_crc(bytes((1, 3, 2, 0, 10)))
+    f3 = make_write_regs_frame(1, 5, [0x11, 0x22])
+    mix = two + f3
+    fs, rest = split_bus_frames(mix)
+    chk("三帧粘一起 → 拆成 3 帧", len(fs) == 3 and rest == b"", str((len(fs), rest.hex())))
+    f3 = make_write_regs_frame(1, 5, [0x11, 0x22])
+    fs, rest = split_bus_frames(two + f3[:5])
+    chk("尾部不完整 → 只出前两帧，剩下的原样留着",
+        len(fs) == 2 and rest == f3[:5], str((len(fs), rest.hex())))
+    fs, rest = split_bus_frames(b"\xff\xff" + mix)
+    chk("前面有垃圾字节也能对齐", len(fs) == 3 and rest == b"", str((len(fs), rest.hex())))
+    fs, rest = split_bus_frames(b"\xff" * 20)
+    chk("纯噪声 → 不出帧，全留尾部", len(fs) == 0 and rest == b"\xff" * 20, str((len(fs), len(rest))))
+    bad = bytearray(add_crc(bytes((1, 3, 0, 0, 0, 1))))
+    bad[4] ^= 0xFF
+    fs, rest = split_bus_frames(bytes(bad))
+    chk("CRC 错的不会被当成帧", len(fs) == 0 and rest == bytes(bad), str((len(fs), rest.hex())))
+    fs, _ = split_bus_frames(add_crc(bytes((1, 6, 0, 9, 0xFF, 0))) + add_crc(bytes((1, 6, 0, 9, 0xFF, 0))))
+    chk("FC06 请求应答同构 → 两帧都标未知",
+        len(fs) == 2 and [parse_bus_frame(f)["dir"] for f in fs] == ["未知", "未知"], str([f.hex() for f in fs]))
+    chk("bus_frame_at 太短返回 None", bus_frame_at(b"\x01\x03", 0) is None)
+
+    # 监控线程端到端：串口分三次把两帧送上来，中间正好切在帧中间
+    class FakeSer:
+        def __init__(self, chunks):
+            self.chunks = list(chunks)
+            self.is_open = True
+
+        def read(self, n):
+            if self.chunks:
+                return self.chunks.pop(0)
+            time.sleep(0.002)
+            return b""
+
+    class Stub:
+        pass
+
+    st = Stub()
+    st.msgq = queue.Queue()
+    st.mon_stop = False
+    st.ser = FakeSer([glue[:5], glue[5:13], glue[13:]])
+    th = threading.Thread(target=App._monitor_loop, args=(st, 0.002), daemon=True)
+    th.start()
+    time.sleep(0.3)
+    st.mon_stop = True
+    th.join(1.0)
+    got = []
+    while not st.msgq.empty():
+        k = st.msgq.get()
+        if k[0] == "bus":
+            got.append(k[1])
+    chk("监控线程收到三段半帧 → 拼出 2 整帧",
+        got == [glue[:13], glue[13:]], str([g.hex() for g in got]))
 
     print()
     print("---- 共 %d 项，失败 %d 项 ----" % (len(checks), len(fails)))
