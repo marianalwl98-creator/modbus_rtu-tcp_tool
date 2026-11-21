@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 try:
     import serial
@@ -347,6 +347,99 @@ def make_write_regs_frame(slave, addr, vals):
                           n >> 8 & 0xFF, n & 0xFF, len(body))) + body)
 
 
+# ============================ 总线监控 ============================
+
+def frame_gap(baud):
+    """判断一帧结束的空闲间隔（秒）：3.5 个字符时间，至少 1.75 ms"""
+    try:
+        b = int(baud)
+    except (TypeError, ValueError):
+        b = 9600
+    return max(0.00175, 3.5 * 11.0 / max(b, 1))
+
+
+def parse_mask(text):
+    """解析屏蔽站号：3,5,10-20 这种写法；空 → 空集合；写错 → None"""
+    txt = (text or "").replace("，", ",").replace(" ", "").replace("\t", "")
+    if not txt:
+        return set()
+    out = set()
+    for part in txt.split(","):
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            try:
+                a, b = int(a), int(b)
+            except ValueError:
+                return None
+            if a > b:
+                a, b = b, a
+            out.update(range(a, b + 1))
+        else:
+            try:
+                out.add(int(part))
+            except ValueError:
+                return None
+    return out
+
+
+def parse_bus_frame(frame):
+    """按帧结构判断请求/应答。看不出结构就返回 None（噪声帧）。
+    返回 dict：sid / fc / dir / addr / qty / val / crc / exc / raw
+    """
+    if len(frame) < 4:
+        return None
+    d = {"sid": frame[0], "fc": frame[1], "dir": "未知", "addr": None, "qty": None,
+         "val": None, "crc": crc_ok(frame), "exc": None, "raw": frame}
+    if len(frame) < 5:
+        return d
+    fc = d["fc"]
+    body = frame[3:-2]
+    if not d["crc"]:
+        return d
+    if fc & 0x80:                                   # 异常应答：站号 功能码|0x80 异常码 CRC
+        d["dir"] = "应答"
+        d["exc"] = frame[2]
+    elif fc in (1, 2, 3, 4):
+        if len(frame) == 8:                         # 请求：站号 功能码 地址 数量 CRC
+            d["dir"] = "请求"
+            d["addr"] = frame[2] << 8 | frame[3]
+            d["qty"] = frame[4] << 8 | frame[5]
+        elif len(frame) == 5 + frame[2]:            # 应答：站号 功能码 字节数 数据 CRC
+            d["dir"] = "应答"
+            d["qty"] = frame[2] // 2 if fc in (3, 4) else frame[2] * 8
+            if fc in (3, 4) and len(body) >= 2:
+                d["val"] = body[0] << 8 | body[1]
+    elif fc in (5, 6):                              # 写单个：请求与应答同构，判断不了方向
+        if len(frame) == 8:
+            d["addr"] = frame[2] << 8 | frame[3]
+            d["val"] = frame[4] << 8 | frame[5]
+    elif fc in (15, 16):
+        if len(frame) == 8:                         # 应答：回显地址与数量
+            d["dir"] = "应答"
+            d["addr"] = frame[2] << 8 | frame[3]
+            d["qty"] = frame[4] << 8 | frame[5]
+        elif len(frame) >= 9 and len(frame) == 9 + frame[6]:
+            d["dir"] = "请求"
+            d["addr"] = frame[2] << 8 | frame[3]
+            d["qty"] = frame[4] << 8 | frame[5]
+    return d
+
+
+def frame_masked(d, sids, hide_req, hide_rsp):
+    """命中屏蔽条件返回 True：这种帧完全不处理"""
+    if d is None:
+        return False
+    if d["sid"] in sids:
+        return True
+    if hide_req and d["dir"] == "请求":
+        return True
+    if hide_rsp and d["dir"] == "应答":
+        return True
+    return False
+
+
 def read_frame_from(ser, timeout, want_len_fn):
     buf = b""
     deadline = time.time() + timeout
@@ -378,6 +471,15 @@ class App:
         self.port_map = {}
         self.tx_count = self.rx_count = self.err_count = 0
         self.log_backlog = []   # 日志暂停刷新时积压的行
+        # 监控
+        self.mon_thread = None
+        self.mon_stop = False
+        self.mon_total = self.mon_ok = self.mon_bad = self.mon_noise = self.mon_exc = 0
+        self.mon_iids = []          # 监控表行 iid，按插入顺序，用来裁上限
+        self.mon_hist = []          # 最近 1 秒的帧时间戳，算帧率
+        self.sid_rows = {}          # 站号 → 统计 dict
+        self.sid_iids = {}          # 站号 → 统计表行 iid
+        self.pending = {}           # 站号 → 发请求的时间（等应答，超 1 秒算超时）
         self._build()
         self.refresh_ports()
         self.load_config(quiet=True)
@@ -388,8 +490,12 @@ class App:
     def _build(self):
         r = self.root
         r.title(APP_TITLE)
-        r.geometry("1200x900")
-        r.minsize(1020, 720)
+        # 按屏幕算，不写死尺寸：1366×768 的笔记本也放得下
+        sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
+        self.win_default = (min(1200, max(880, sw - 60)), min(900, max(560, sh - 140)))
+        r.geometry("%dx%d" % self.win_default)
+        r.minsize(880, 520)
+        self.log_h = 220            # 日志区高度（可拖，存配置）
         try:
             ttk.Style().theme_use("vista")
         except Exception:
@@ -408,15 +514,42 @@ class App:
 
         self._build_port_bar()
 
-        self.frm_body = ttk.Frame(r)
-        self.frm_body.pack(fill="both", expand=True, padx=8, pady=2)
+        # 上下可拖：上面的页面 + 下面的报文日志
+        self.vpan = ttk.PanedWindow(r, orient="vertical")
+        self.vpan.pack(fill="both", expand=True, padx=8, pady=2)
+        self.frm_body = ttk.Frame(self.vpan)
+        self.vpan.add(self.frm_body, weight=4)
         self.frm_master = ttk.LabelFrame(self.frm_body, text=" 主机：地址表（20 行） ")
         self.frm_slave = ttk.LabelFrame(self.frm_body, text=" 从机模拟：数据表 ")
+        self.frm_monitor = ttk.LabelFrame(self.frm_body, text=" 总线监控（只听不发） ")
         self._build_master()
         self._build_slave()
+        self._build_monitor()
         self.frm_master.pack(fill="both", expand=True)
 
         self._build_log()
+        self._log_h_applied = False
+        self.vpan.bind("<Configure>", self._on_vpan_configure)
+        self.root.after(150, self.apply_log_height)
+
+    def _on_vpan_configure(self, _e=None):
+        """第一次拿到真实高度后再摆日志区，不然算出来的分隔位置是错的"""
+        if getattr(self, "_log_h_applied", False):
+            return
+        if self.vpan.winfo_height() > 260:
+            self.apply_log_height()
+            self._log_h_applied = True
+
+    def apply_log_height(self):
+        """把日志区高度设成配置里的值（默认 220px），并夹到窗口内"""
+        try:
+            total = self.vpan.winfo_height()
+            if total <= 120:
+                return
+            want = max(80, min(int(self.log_h), total - 200))
+            self.vpan.sashpos(0, total - want)
+        except Exception:
+            pass
 
     def _build_port_bar(self):
         box = ttk.LabelFrame(self.root, text=" 串口设置 ")
@@ -454,6 +587,8 @@ class App:
                         command=self.on_mode).pack(side="left", padx=(4, 0))
         ttk.Radiobutton(r1, text="从机", value="slave", variable=self.var_mode,
                         command=self.on_mode).pack(side="left", padx=(4, 0))
+        ttk.Radiobutton(r1, text="监控", value="monitor", variable=self.var_mode,
+                        command=self.on_mode).pack(side="left", padx=(4, 0))
 
         self.btn_open = ttk.Button(r1, text="打开串口", width=10, command=self.toggle_port)
         self.btn_open.pack(side="left", padx=10)
@@ -468,7 +603,48 @@ class App:
                   foreground="#777777").pack(side="left", padx=8)
 
     def _build_master(self):
-        f = self.frm_master
+        holder = self.frm_master
+
+        # 底部按钮栏固定不动，20 行地址表放在可滚动区域里（小屏幕也能看全）
+        bar = ttk.Frame(holder)
+        bar.pack(side="bottom", fill="x", padx=4, pady=(2, 4))
+        ttk.Button(bar, text="读全部", command=lambda: self.start_op("read", list(range(20)))).pack(
+            side="left")
+        ttk.Button(bar, text="写全部", command=lambda: self.start_op("write", list(range(20)))).pack(
+            side="left", padx=4)
+        ttk.Button(bar, text="读选中", command=lambda: self.start_op("read", self.checked())).pack(
+            side="left")
+        ttk.Button(bar, text="写选中", command=lambda: self.start_op("write", self.checked())).pack(
+            side="left", padx=4)
+        ttk.Button(bar, text="清空状态", command=self.clear_status).pack(side="left")
+        ttk.Button(bar, text="扫描站号", command=self.scan_slaves).pack(side="left", padx=(12, 0))
+        ttk.Label(bar, text="  字节序").pack(side="left")
+        ttk.Combobox(bar, width=6, state="readonly", values=BYTE_ORDERS,
+                     textvariable=self.var_byteorder).pack(side="left", padx=2)
+
+        ttk.Checkbutton(bar, text="自动轮询", variable=self.var_poll,
+                        command=self.on_poll).pack(side="left", padx=(20, 2))
+        ttk.Combobox(bar, width=6, state="readonly", values=("200", "500", "1000", "2000", "5000"),
+                     textvariable=self.var_interval).pack(side="left")
+        ttk.Label(bar, text="ms").pack(side="left", padx=(2, 0))
+
+        canvas = tk.Canvas(holder, highlightthickness=0, borderwidth=0,
+                           bg=ttk.Style().lookup("TFrame", "background") or "#f0f0f0")
+        sbv = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=sbv.set)
+        sbv.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        f = ttk.Frame(canvas)
+        win = canvas.create_window((0, 0), window=f, anchor="nw")
+        f.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win, width=e.width))
+
+        def _wheel(e):
+            canvas.yview_scroll(int(-e.delta / 120), "units")
+
+        canvas.bind("<Enter>", lambda e: canvas.bind_all("<MouseWheel>", _wheel))
+        canvas.bind("<Leave>", lambda e: canvas.unbind_all("<MouseWheel>"))
+
         head = ("✓", "#", "读写", "功能区", "地址(0-65535)", "功能码", "类型", "值 / 读结果", "状态")
         for c, t in enumerate(head):
             tk.Label(f, text=t, font=FONT, anchor="w").grid(
@@ -512,28 +688,6 @@ class App:
                        lambda e, n=i: self.on_fc_change(n))
 
         f.columnconfigure(9, weight=1)
-
-        bar = ttk.Frame(f)
-        bar.grid(row=21, column=0, columnspan=9, sticky="ew", padx=4, pady=(6, 4))
-        ttk.Button(bar, text="读全部", command=lambda: self.start_op("read", list(range(20)))).pack(
-            side="left")
-        ttk.Button(bar, text="写全部", command=lambda: self.start_op("write", list(range(20)))).pack(
-            side="left", padx=4)
-        ttk.Button(bar, text="读选中", command=lambda: self.start_op("read", self.checked())).pack(
-            side="left")
-        ttk.Button(bar, text="写选中", command=lambda: self.start_op("write", self.checked())).pack(
-            side="left", padx=4)
-        ttk.Button(bar, text="清空状态", command=self.clear_status).pack(side="left")
-        ttk.Button(bar, text="扫描站号", command=self.scan_slaves).pack(side="left", padx=(12, 0))
-        ttk.Label(bar, text="  字节序").pack(side="left")
-        ttk.Combobox(bar, width=6, state="readonly", values=BYTE_ORDERS,
-                     textvariable=self.var_byteorder).pack(side="left", padx=2)
-
-        ttk.Checkbutton(bar, text="自动轮询", variable=self.var_poll,
-                        command=self.on_poll).pack(side="left", padx=(20, 2))
-        ttk.Combobox(bar, width=6, state="readonly", values=("200", "500", "1000", "2000", "5000"),
-                     textvariable=self.var_interval).pack(side="left")
-        ttk.Label(bar, text="ms").pack(side="left", padx=(2, 0))
 
     def _build_slave(self):
         f = self.frm_slave
@@ -580,9 +734,83 @@ class App:
         self.wrec_tree.bind("<Double-1>", self.on_wrec_dclick)
         self.slave.on_write = self.on_slave_write
 
+    def _build_monitor(self):
+        f = self.frm_monitor
+        bar = ttk.Frame(f)
+        bar.pack(fill="x", padx=6, pady=(4, 2))
+
+        ttk.Label(bar, text="屏蔽站号").pack(side="left")
+        self.var_mask = tk.StringVar()
+        self.ent_mask = ttk.Entry(bar, width=16, textvariable=self.var_mask)
+        self.ent_mask.pack(side="left", padx=(2, 4))
+        ttk.Label(bar, text="如 3,5,10-20，留空=不屏蔽",
+                  foreground="#777777").pack(side="left")
+        self.var_maskreq = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="屏蔽请求", variable=self.var_maskreq).pack(side="left", padx=(12, 0))
+        self.var_maskrsp = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bar, text="屏蔽应答", variable=self.var_maskrsp).pack(side="left", padx=(6, 0))
+
+        ttk.Button(bar, text="导出 txt", command=self.export_monitor).pack(side="right")
+        ttk.Button(bar, text="清空监控", command=self.clear_monitor).pack(side="right", padx=4)
+        self.var_monfollow = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="自动滚动", variable=self.var_monfollow).pack(side="right", padx=8)
+        self.lb_mon = ttk.Label(bar, text="帧 0  有效 0  CRC错 0  异常 0  0 帧/秒")
+        self.lb_mon.pack(side="right", padx=8)
+
+        pan = ttk.PanedWindow(f, orient="horizontal")
+        pan.pack(fill="both", expand=True, padx=6, pady=(2, 6))
+
+        box1 = ttk.Frame(pan)
+        pan.add(box1, weight=3)
+        cols = (("time", "时间", 70), ("dir", "方向", 50), ("sid", "站号", 45),
+                ("fc", "功能码", 62), ("addr", "地址", 70), ("val", "数量/值", 80),
+                ("crc", "CRC", 45), ("raw", "原始报文", 240))
+        self.mon_tree = ttk.Treeview(box1, columns=[c[0] for c in cols],
+                                     show="headings", height=8)
+        for name, txt, w in cols:
+            self.mon_tree.heading(name, text=txt)
+            self.mon_tree.column(name, width=w, anchor="w", stretch=(name == "raw"))
+        self.mon_tree.tag_configure("exc", foreground="#c62828")
+        self.mon_tree.tag_configure("bad", foreground="#a05a00")
+        msb = ttk.Scrollbar(box1, command=self.mon_tree.yview)
+        self.mon_tree.configure(yscrollcommand=msb.set)
+        msb.pack(side="right", fill="y")
+        self.mon_tree.pack(side="left", fill="both", expand=True)
+
+        rbox = ttk.PanedWindow(pan, orient="vertical")
+        pan.add(rbox, weight=2)
+
+        box2 = ttk.LabelFrame(rbox, text=" 各站号 ")
+        rbox.add(box2, weight=3)
+        scols = (("sid", "站号", 48), ("req", "请求", 48), ("rsp", "应答", 48),
+                 ("to", "超时", 48), ("last", "最后应答", 80))
+        self.sid_tree = ttk.Treeview(box2, columns=[c[0] for c in scols],
+                                     show="headings", height=6)
+        for name, txt, w in scols:
+            self.sid_tree.heading(name, text=txt)
+            self.sid_tree.column(name, width=w, anchor="center")
+        ssb = ttk.Scrollbar(box2, command=self.sid_tree.yview)
+        self.sid_tree.configure(yscrollcommand=ssb.set)
+        ssb.pack(side="right", fill="y")
+        self.sid_tree.pack(side="left", fill="both", expand=True)
+
+        box3 = ttk.LabelFrame(rbox, text=" 异常应答 ")
+        rbox.add(box3, weight=2)
+        ecols = (("time", "时间", 70), ("sid", "站号", 45),
+                 ("fc", "功能码", 62), ("text", "异常", 150))
+        self.exc_tree = ttk.Treeview(box3, columns=[c[0] for c in ecols],
+                                     show="headings", height=4)
+        for name, txt, w in ecols:
+            self.exc_tree.heading(name, text=txt)
+            self.exc_tree.column(name, width=w, anchor="w")
+        esb = ttk.Scrollbar(box3, command=self.exc_tree.yview)
+        self.exc_tree.configure(yscrollcommand=esb.set)
+        esb.pack(side="right", fill="y")
+        self.exc_tree.pack(side="left", fill="both", expand=True)
+
     def _build_log(self):
-        box = ttk.LabelFrame(self.root, text=" 报文日志 ")
-        box.pack(fill="both", expand=False, padx=8, pady=(2, 8))
+        box = ttk.LabelFrame(self.vpan, text=" 报文日志 ")
+        self.vpan.add(box, weight=3)
         bar = ttk.Frame(box)
         bar.pack(fill="x", padx=6, pady=(2, 0))
         ttk.Button(bar, text="清空日志", command=self.clear_log).pack(side="left")
@@ -667,10 +895,13 @@ class App:
             dev, self.var_baud.get(), self.var_parity.get()[:1], self.var_stop.get()), "info")
         if self.var_mode.get() == "slave":
             self.start_slave()
+        elif self.var_mode.get() == "monitor":
+            self.start_monitor()
 
     def close_port(self):
         self.var_poll.set(False)
         self.stop_slave()
+        self.stop_monitor()
         if self.ser:
             try:
                 self.ser.close()
@@ -683,17 +914,26 @@ class App:
 
     # ---------- 模式 ----------
     def on_mode(self):
-        if self.var_mode.get() == "slave":
-            self.var_poll.set(False)
-            self.frm_master.pack_forget()
+        mode = self.var_mode.get()
+        self.var_poll.set(False)
+        for fr in (self.frm_master, self.frm_slave, self.frm_monitor):
+            fr.pack_forget()
+        if mode == "slave":
+            self.stop_monitor()
             self.frm_slave.pack(fill="both", expand=True)
             self.load_slave_text()
             if self.ser:
                 self.start_slave()
             self.log_line("切换到从机模式（本机作为从站应答，站号 %s）" % self.var_slave.get(), "info")
+        elif mode == "monitor":
+            self.stop_slave()
+            self.frm_monitor.pack(fill="both", expand=True)
+            if self.ser:
+                self.start_monitor()
+            self.log_line("切换到监控模式：只听不发，旁听总线上的报文", "info")
         else:
             self.stop_slave()
-            self.frm_slave.pack_forget()
+            self.stop_monitor()
             self.frm_master.pack(fill="both", expand=True)
             self.log_line("切换到主机模式", "info")
 
@@ -750,6 +990,178 @@ class App:
             return v if 1 <= v <= 247 else 1
         except ValueError:
             return 1
+
+    # ---------- 监控（只听不发） ----------
+    def start_monitor(self):
+        if self.mon_thread and self.mon_thread.is_alive():
+            return
+        self.mon_stop = False
+        self.mon_thread = threading.Thread(target=self._monitor_loop,
+                                          args=(frame_gap(self.var_baud.get()),),
+                                          daemon=True)
+        self.mon_thread.start()
+
+    def stop_monitor(self):
+        self.mon_stop = True
+        t = self.mon_thread
+        if t and t.is_alive():
+            t.join(timeout=0.5)
+        self.mon_thread = None
+
+    def _monitor_loop(self, gap):
+        """只读串口，按空闲间隔切帧（Modbus RTU 里 3.5 个字符时间就是帧边界）"""
+        ser = self.ser
+        buf = bytearray()
+        last = 0.0
+        while not self.mon_stop and ser and ser.is_open:
+            try:
+                data = ser.read(256)
+            except Exception:
+                break
+            now = time.time()
+            if data:
+                if buf and now - last > gap:
+                    self.msgq.put(("bus", bytes(buf)))
+                    del buf[:]
+                buf += data
+                last = now
+            elif buf and now - last > gap:
+                self.msgq.put(("bus", bytes(buf)))
+                del buf[:]
+
+    def _mask_sids(self):
+        sids = parse_mask(self.var_mask.get())
+        if sids is None:                      # 写法错：红字提示，先当没屏蔽
+            self.ent_mask.configure(foreground="#c62828")
+            return set()
+        self.ent_mask.configure(foreground="#000000")
+        return sids
+
+    def on_bus_frame(self, frame):
+        d = parse_bus_frame(frame)
+        if frame_masked(d, self._mask_sids(), self.var_maskreq.get(), self.var_maskrsp.get()):
+            return                            # 屏蔽的帧当它不存在：不显示、不计数、不写日志
+        self.mon_total += 1
+        ts = time.strftime("%H:%M:%S")
+        now = time.time()
+        self.mon_hist.append(now)
+        while self.mon_hist and now - self.mon_hist[0] > 1.0:
+            self.mon_hist.pop(0)
+
+        if d is None:
+            self.mon_noise += 1
+            row = (ts, "噪声", "", "", "", "", "错", hexs(frame))
+            tag = "bad"
+        else:
+            crc_txt = "对"
+            if d["crc"]:
+                self.mon_ok += 1
+            else:
+                self.mon_bad += 1
+                crc_txt = "错"
+            if d["val"] is not None:
+                val_txt = str(d["val"])
+            elif d["qty"] is not None:
+                val_txt = "%d 个" % d["qty"]
+            else:
+                val_txt = ""
+            row = (ts, d["dir"], str(d["sid"]),
+                   "%02X%s" % (d["fc"], " 异常" if d["exc"] else ""),
+                   "" if d["addr"] is None else str(d["addr"]),
+                   val_txt, crc_txt, hexs(frame))
+            tag = "exc" if d["exc"] else ("" if d["crc"] else "bad")
+        iid = self.mon_tree.insert("", "end", values=row, tags=(tag,) if tag else ())
+        self.mon_iids.append(iid)
+        if len(self.mon_iids) > 2000:        # 只留最近 2000 帧
+            for old in self.mon_iids[:500]:
+                self.mon_tree.delete(old)
+            del self.mon_iids[:500]
+        if self.var_monfollow.get():
+            self.mon_tree.see(iid)
+
+        if d is not None and d["crc"]:
+            self._mon_stats(d, ts, now)
+        self.lb_mon.configure(text="帧 %d  有效 %d  CRC错 %d  异常 %d  %d 帧/秒" % (
+            self.mon_total, self.mon_ok, self.mon_bad, self.mon_exc, len(self.mon_hist)))
+        self.log_frame("RX", frame)
+
+    def _mon_stats(self, d, ts, now):
+        sid = d["sid"]
+        st = self.sid_rows.get(sid)
+        if st is None:
+            st = {"req": 0, "rsp": 0, "to": 0, "last": "—"}
+            self.sid_rows[sid] = st
+        if d["exc"]:
+            self.mon_exc += 1
+            self.exc_tree.insert("", "end", values=(
+                ts, sid, "%02X" % d["fc"],
+                "异常码 %02X %s" % (d["exc"], EXC_TEXT.get(d["exc"], ""))), tags=("exc",))
+            kids = self.exc_tree.get_children()
+            if len(kids) > 500:
+                self.exc_tree.delete(kids[0])
+        if d["dir"] == "请求":
+            st["req"] += 1
+            self.pending[sid] = now
+        elif d["dir"] == "应答":
+            st["rsp"] += 1
+            st["last"] = ts
+            self.pending.pop(sid, None)
+        self._render_sid(sid)
+
+    def _render_sid(self, sid):
+        st = self.sid_rows[sid]
+        vals = (sid, st["req"], st["rsp"], st["to"], st["last"])
+        iid = self.sid_iids.get(sid)
+        if iid and self.sid_tree.exists(iid):
+            self.sid_tree.item(iid, values=vals)
+        else:
+            self.sid_iids[sid] = self.sid_tree.insert("", "end", values=vals)
+
+    def _tick_timeout(self):
+        """请求发出去 1 秒还没应答，算该站号一次超时"""
+        if not self.pending or not self.mon_thread:
+            return
+        now = time.time()
+        for sid, t0 in list(self.pending.items()):
+            if now - t0 > 1.0:
+                st = self.sid_rows.get(sid)
+                if st:
+                    st["to"] += 1
+                    self._render_sid(sid)
+                del self.pending[sid]
+
+    def clear_monitor(self):
+        for iid in self.mon_tree.get_children():
+            self.mon_tree.delete(iid)
+        for iid in self.sid_tree.get_children():
+            self.sid_tree.delete(iid)
+        for iid in self.exc_tree.get_children():
+            self.exc_tree.delete(iid)
+        self.mon_iids, self.mon_hist, self.pending = [], [], {}
+        self.sid_rows, self.sid_iids = {}, {}
+        self.mon_total = self.mon_ok = self.mon_bad = self.mon_noise = self.mon_exc = 0
+        self.lb_mon.configure(text="帧 0  有效 0  CRC错 0  异常 0  0 帧/秒")
+
+    def export_monitor(self):
+        rows = self.mon_tree.get_children()
+        if not rows:
+            messagebox.showinfo("提示", "监控表还是空的，没有可导出的记录")
+            return
+        path = filedialog.asksaveasfilename(
+            title="导出监控记录", defaultextension=".txt",
+            initialfile=time.strftime("modbus_%Y%m%d_%H%M%S.txt"),
+            filetypes=(("文本文件", "*.txt"), ("所有文件", "*.*")))
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8-sig") as fp:
+                fp.write("时间\t方向\t站号\t功能码\t地址\t数量/值\tCRC\t原始报文\n")
+                for iid in rows:
+                    fp.write("\t".join(str(v) for v in self.mon_tree.item(iid, "values")) + "\n")
+        except Exception as e:
+            messagebox.showerror("导出失败", str(e))
+            return
+        self.log_line("监控记录已导出：%s（%d 行）" % (path, len(rows)), "info")
 
     def load_slave_text(self):
         for key, txt in self.slave_texts.items():
@@ -1049,6 +1461,9 @@ class App:
 
     # ---------- 自定义报文 ----------
     def send_raw(self):
+        if self.var_mode.get() == "monitor":
+            messagebox.showwarning("提示", "监控模式只听不发，先切回主机模式再发报文")
+            return
         if not self.ser:
             messagebox.showwarning("提示", "请先打开串口")
             return
@@ -1083,12 +1498,25 @@ class App:
     def cfg_path(self):
         return os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), CFG_NAME)
 
+    def _current_log_h(self):
+        try:
+            h = self.vpan.winfo_height() - self.vpan.sashpos(0)
+            if 60 <= h <= 2000:
+                return int(h)
+        except Exception:
+            pass
+        return int(self.log_h)
+
     def save_config(self, quiet=False):
         data = {
             "port": self.var_port.get(), "baud": self.var_baud.get(),
             "stop": self.var_stop.get(), "parity": self.var_parity.get(),
             "slave": self.var_slave.get(), "mode": self.var_mode.get(),
             "interval": self.var_interval.get(), "byteorder": self.var_byteorder.get(),
+            "mask": self.var_mask.get(), "mask_req": bool(self.var_maskreq.get()),
+            "mask_rsp": bool(self.var_maskrsp.get()),
+            "win": [self.root.winfo_width(), self.root.winfo_height()],
+            "logh": self._current_log_h(),
             "rows": [{"chk": bool(r["chk"].get()), "zone": r["zone"].get(),
                       "addr": r["addr"].get(), "fc": r["fc"].get(),
                       "type": r["type"].get(), "val": r["val"].get()} for r in self.rows],
@@ -1144,7 +1572,24 @@ class App:
                         tbl[idx] = int(v) & 0xFFFF
             if data.get("port") in self.cb_port["values"]:
                 self.var_port.set(data["port"])
-            if data.get("mode") in ("master", "slave") and \
+            self.var_mask.set(str(data.get("mask", "")))
+            self.var_maskreq.set(bool(data.get("mask_req", False)))
+            self.var_maskrsp.set(bool(data.get("mask_rsp", False)))
+            lh = data.get("logh")
+            if isinstance(lh, (int, float)) and 60 <= lh <= 2000:
+                self.log_h = int(lh)
+            win = data.get("win")
+            if isinstance(win, list) and len(win) == 2:
+                try:
+                    w, h = int(win[0]), int(win[1])
+                except (TypeError, ValueError):
+                    w = h = 0
+                sw = self.root.winfo_screenwidth()
+                sh = self.root.winfo_screenheight()
+                if w >= 880 and h >= 520:    # 夹到当前屏幕里，换了显示器也不会跑出去
+                    self.root.geometry("%dx%d" % (min(w, sw - 20), min(h, sh - 40)))
+            self.apply_log_height()
+            if data.get("mode") in ("master", "slave", "monitor") and \
                     data["mode"] != self.var_mode.get():
                 self.var_mode.set(data["mode"])
                 self.on_mode()
@@ -1228,8 +1673,12 @@ class App:
                     self.record_slave_write(msg[1], msg[2], msg[3])
                 elif kind == "scanfound":
                     self.on_scan_found(msg[1])
+                elif kind == "bus":
+                    self.on_bus_frame(msg[1])
         except queue.Empty:
             pass
+        if self.mon_thread:
+            self._tick_timeout()
         self.root.after(40, self._pump)
 
     # ---------- 主机写入记录 ----------
@@ -1310,6 +1759,7 @@ class App:
         try:
             self.var_poll.set(False)
             self.stop_slave()
+            self.stop_monitor()
             if self.ser:
                 self.ser.close()
         except Exception:
@@ -1574,6 +2024,37 @@ def selftest():
             chk("非法报文 %r 报错" % bad[:10], False)
         except ValueError:
             chk("非法报文 %r 报错" % bad[:10], True)
+
+    print("=== 12. 总线监控解析 ===")
+    chk("frame_gap(9600) = 3.5 字符", abs(frame_gap(9600) - 3.5 * 11 / 9600) < 1e-9, frame_gap(9600))
+    chk("frame_gap(115200) 取 1.75ms 下限", abs(frame_gap(115200) - 0.00175) < 1e-9, frame_gap(115200))
+    chk("parse_mask('3,5,10-20')", parse_mask("3,5,10-20") == {3, 5} | set(range(10, 21)),
+        parse_mask("3,5,10-20"))
+    chk("parse_mask 全角逗号也认", parse_mask("1，2") == {1, 2}, parse_mask("1，2"))
+    chk("parse_mask('20-10') 自动反序", parse_mask("20-10") == set(range(10, 21)), parse_mask("20-10"))
+    chk("parse_mask('') = 空集合", parse_mask("") == set())
+    chk("parse_mask('abc') = None", parse_mask("abc") is None)
+    d = parse_bus_frame(add_crc(bytes((1, 3, 0, 0, 0, 1))))
+    chk("FC03 请求 → 请求/地址0/数量1",
+        d["dir"] == "请求" and d["addr"] == 0 and d["qty"] == 1, d)
+    d = parse_bus_frame(add_crc(bytes((1, 3, 2, 0, 10))))
+    chk("FC03 应答 → 应答/数量1/值10", d["dir"] == "应答" and d["qty"] == 1 and d["val"] == 10, d)
+    d = parse_bus_frame(add_crc(bytes((1, 0x83, 2))))
+    chk("异常应答 → 应答/异常码2", d["dir"] == "应答" and d["exc"] == 2, d)
+    d = parse_bus_frame(make_write_regs_frame(1, 5, [0x11, 0x22]))
+    chk("FC16 请求 → 请求/地址5/数量2", d["dir"] == "请求" and d["addr"] == 5 and d["qty"] == 2, d)
+    d = parse_bus_frame(add_crc(bytes((1, 16, 0, 5, 0, 2))))
+    chk("FC16 应答 → 应答/地址5/数量2", d["dir"] == "应答" and d["addr"] == 5 and d["qty"] == 2, d)
+    d = parse_bus_frame(add_crc(bytes((1, 5, 0, 9, 0xFF, 0))))
+    chk("FC05 请求应答同构 → 方向未知", d["dir"] == "未知" and d["addr"] == 9, d)
+    chk("太短的帧 → None", parse_bus_frame(b"\x01\x03") is None)
+    d = parse_bus_frame(bytes.fromhex("010300000001850A"))
+    chk("坏 CRC 标出来", d is not None and d["crc"] is False, d)
+    d = parse_bus_frame(add_crc(bytes((7, 3, 0, 0, 0, 1))))
+    chk("屏蔽站号命中", frame_masked(d, {7}, False, False) is True)
+    chk("屏蔽站号不命中", frame_masked(d, {8}, False, False) is False)
+    chk("屏蔽请求方向", frame_masked(d, set(), True, False) is True)
+    chk("屏蔽应答方向不命中请求", frame_masked(d, set(), False, True) is False)
 
     print()
     print("---- 共 %d 项，失败 %d 项 ----" % (len(checks), len(fails)))
