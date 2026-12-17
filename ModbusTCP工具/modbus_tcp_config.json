@@ -1,0 +1,129 @@
+{
+ "cfg": {
+  "ip": "127.0.0.1",
+  "port": 502,
+  "conn_ms": 2000,
+  "reply_ms": 1000,
+  "idle_s": 30,
+  "unit": 1,
+  "order": "ABCD",
+  "interval": 500,
+  "cadence": "uniform"
+ },
+ "rows": [
+  {
+   "chk": true,
+   "ip": "127.0.0.1",
+   "port": "502",
+   "unit": "1",
+   "zone": "4x",
+   "fc": 3,
+   "addr": "0",
+   "type": "16位无符号",
+   "itv": "",
+   "val": "",
+   "status": ""
+  },
+  {
+   "chk": true,
+   "ip": "127.0.0.1",
+   "port": "502",
+   "unit": "1",
+   "zone": "4x",
+   "fc": 3,
+   "addr": "1",
+   "type": "16位无符号",
+   "itv": "",
+   "val": "",
+   "status": ""
+  },
+  {
+   "chk": true,
+   "ip": "127.0.0.1",
+   "port": "502",
+   "unit": "1",
+   "zone": "4x",
+   "fc": 3,
+   "addr": "2",
+   "type": "16位无符号",
+   "itv": "",
+   "val": "",
+   "status": ""
+  },
+  {
+   "chk": true,
+   "ip": "127.0.0.1",
+   "port": "502",
+   "unit": "1",
+   "zone": "4x",
+   "fc": 3,
+   "addr": "3",
+   "type": "16位无符号",
+   "itv": "",
+   "val": "",
+   "status": ""
+  },
+  {
+   "chk": true,
+   "ip": "127.0.0.1",
+   "port": "502",
+   "unit": "1",
+   "zone": "4x",
+   "fc": 3,
+   "addr": "4",
+   "type": "16位无符号",
+   "itv": "",
+   "val": "",
+   "status": ""
+  },
+  {
+   "chk": true,
+   "ip": "127.0.0.1",
+   "port": "502",
+   "unit": "1",
+   "zone": "4x",
+   "fc": 3,
+   "addr": "5",
+   "type": "16位无符号",
+   "itv": "",
+   "val": "",
+   "status": ""
+  },
+  {
+   "chk": true,
+   "ip": "127.0.0.1",
+   "port": "502",
+   "unit": "1",
+   "zone": "4x",
+   "fc": 3,
+   "addr": "6",
+   "type": "16位无符号",
+   "itv": "",
+   "val": "",
+   "status": ""
+  },
+  {
+   "chk": true,
+   "ip": "127.0.0.1",
+   "port": "502",
+   "unit": "1",
+   "zone": "4x",
+   "fc": 3,
+   "addr": "7",
+   "type": "16位无符号",
+   "itv": "",
+   "val": "",
+   "status": ""
+  }
+ ],
+ "compare": {
+  "ips": [],
+  "addrs": [],
+  "unit": 1
+ },
+ "slave": {
+  "bind": "0.0.0.0",
+  "port": "502",
+  "units": ""
+ }
+}
